@@ -27,6 +27,19 @@ import org.json.JSONObject
 class TunnelService : android.app.Service() {
     private val journal by lazy { SessionJournal(this) }
     private var transportChanged = false
+    private val powerLevels = mutableMapOf<String, Int>()
+    @Volatile private var diagnostics = "inactive"
+
+    // Android shell's dumpsys reports aggregate counters only. Never expose profile or endpoint
+    // data.
+    override fun dump(
+        fd: java.io.FileDescriptor,
+        writer: java.io.PrintWriter,
+        args: Array<out String>,
+    ) {
+        writer.println(diagnostics)
+    }
+
     private val worker = HandlerThread("network-control")
     private lateinit var handler: Handler
     private lateinit var messenger: Messenger
@@ -338,6 +351,10 @@ class TunnelService : android.app.Service() {
                     row.str("state") == "Running" &&
                     (applied.mode == Mode.PROXY || plan?.ids?.contains(id) == true)
             }
+        val light = powerLevels.values.count { it == 1 }
+        val deep = powerLevels.values.count { it == 2 }
+        diagnostics =
+            "desired=${desired.size} running=$ready light=$light deep=$deep observers=${clients.size}"
         QuickControls.refresh(this, desired.size, ready)
         if (desired.isEmpty()) {
             finishSession()
@@ -347,6 +364,8 @@ class TunnelService : android.app.Service() {
                     !ok -> "正在恢复连接"
                     launched.isEmpty() -> paused.values.firstOrNull() ?: "等待连接条件"
                     startup -> "正在建立连接"
+                    deep > 0 && deep == launched.size -> "$deep 个网络运行中 · 深度省电"
+                    light + deep > 0 -> "${launched.size} 个网络运行中 · ${light+deep} 个省电中"
                     else -> "${launched.size} 个网络运行中 · ${applied.mode.title}"
                 }
             if (lastNotify != text) {
@@ -429,6 +448,19 @@ class TunnelService : android.app.Service() {
         for (row in rows) {
             val key = row.str("id")
             if (key !in launched) continue
+            val level = row.optInt("stage")
+            val previous = powerLevels.put(key, level)
+            if (previous != null && previous != level) {
+                log(
+                    key,
+                    "info",
+                    when (level) {
+                        2 -> "进入深度省电，保留可用连接"
+                        1 -> "进入轻度省电，降低探测频率"
+                        else -> "退出省电，恢复正常连接维护"
+                    },
+                )
+            }
             if (row.optBoolean("failed") || row.str("state") == "Stopped") {
                 fail(key, "核心启动失败，请检查地址、网络密钥和监听端口")
                 changed = true
@@ -497,6 +529,7 @@ class TunnelService : android.app.Service() {
     }
 
     private fun stopInstance(id: String) {
+        powerLevels.remove(id)
         if (launched.remove(id) != null) Native.stop(id)
         paused.remove(id)
     }
@@ -512,11 +545,13 @@ class TunnelService : android.app.Service() {
         if (nativeReady) runCatching { Native.request("clear") }
         desired.clear()
         launched.clear()
+        powerLevels.clear()
         paused.clear()
         startup = false
     }
 
     private fun finishSession() {
+        diagnostics = "inactive"
         if (lastStart != 0) {
             checkpoint()
             QuickControls.refresh(this, 0, 0)

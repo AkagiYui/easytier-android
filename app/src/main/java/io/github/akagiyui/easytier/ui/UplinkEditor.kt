@@ -16,6 +16,8 @@ import io.github.akagiyui.easytier.*
 import io.github.akagiyui.easytier.engine.*
 import io.github.akagiyui.easytier.model.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 
 @Composable
@@ -41,9 +43,16 @@ fun UplinkEditor(old: Uplink, dismiss: () -> Unit, save: (Uplink) -> Unit) {
                         .sortedBy { it.second.lowercase() }
                 }
         }
+    val scope = rememberCoroutineScope()
+    var checking by remember { mutableStateOf(false) }
+    var result by remember(config) { mutableStateOf<Pair<Boolean, String>?>(null) }
     val valid = runCatching { config.validate() }.exceptionOrNull()
     AlertDialog(
         onDismissRequest = dismiss,
+        properties =
+            androidx.compose.ui.window.DialogProperties(
+                securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn,
+            ),
         title = { Text(if (selecting) "选择代理应用" else "外部 SOCKS5") },
         text = {
             if (selecting)
@@ -84,6 +93,32 @@ fun UplinkEditor(old: Uplink, dismiss: () -> Unit, save: (Uplink) -> Unit) {
                     }
                     Field("DNS 服务器 · 通过代理", config.dns) { config = config.copy(dns = it.trim()) }
                     Detail("启用 Magic DNS 后优先使用组网 DNS。外部代理不可用时，其他应用的联网可能中断。")
+                    OutlinedButton(
+                        onClick = {
+                            val target = config
+                            checking = true
+                            result = null
+                            scope.launch {
+                                try {
+                                    val text =
+                                        runInterruptible(Dispatchers.IO) { inspectProxy(target) }
+                                    if (target == config) result = true to text
+                                } catch (e: Exception) {
+                                    if (target == config) result = false to reason(e)
+                                } finally {
+                                    checking = false
+                                }
+                            }
+                        },
+                        enabled = !checking && valid == null,
+                        shape = smallCorners,
+                    ) {
+                        Text(if (checking) "正在检测" else "检测本机代理")
+                    }
+                    result?.let { (success, message) ->
+                        Detail(message, tint = if (success) positive else color.error)
+                    }
+                    Detail("仅检测本机端口，不验证代理的外网连通性。")
                     if (valid != null && config.app.isNotEmpty())
                         Detail(reason(valid), tint = color.error)
                 }

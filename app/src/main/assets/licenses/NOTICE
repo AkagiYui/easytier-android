@@ -11,5 +11,6 @@ reporting and inbound policy are in native/. See LGPL-3.0 and GPL-3.0.
 External proxy transport: hev-socks5-tunnel, hev-socks5-core, hev-task-system,
 lwIP and YAML. See the corresponding notices in this directory.
 
-The application uses Kotlin, kotlinx.coroutines, AndroidX, ZXing and the Shizuku
-API. See Apache-2.0 and the licenses bundled by the respective libraries.
+The application uses Kotlin, kotlinx.coroutines, AndroidX and ZXing. See
+Apache-2.0 and the licenses bundled by the respective libraries. The optional
+Shizuku API is distributed under the MIT license (see Shizuku-API).
