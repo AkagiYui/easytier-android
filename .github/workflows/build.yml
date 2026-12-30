@@ -1,0 +1,122 @@
+name: Build Android
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    name: ${{ matrix.abi }} · ${{ matrix.label }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            rust: aarch64-linux-android
+            label: APK and lint
+          - abi: x86_64
+            rust: x86_64-linux-android
+            label: Android device tests
+    env:
+      ET_ANDROID_ABI: ${{ matrix.abi }}
+      CARGO_BUILD_JOBS: 3
+      CARGO_NET_RETRY: 5
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      PROTOC_INCLUDE: /usr/include
+      GRADLE_OPTS: -Dorg.gradle.daemon=false
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+      - name: Verify wrapper and prepare toolchains
+        shell: bash
+        run: |
+          echo "7d3a4ac4de1c32b59bc6a4eb8ecb8e612ccd0cf1ae1e99f66902da64df296172  gradle/wrapper/gradle-wrapper.jar" | sha256sum -c -
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libclang-dev protobuf-compiler libprotobuf-dev mold acl
+          rustup toolchain install stable --profile minimal --target ${{ matrix.rust }}
+          rustup default stable
+          rustc -V
+          protoc --version
+          test -f /usr/include/google/protobuf/descriptor.proto
+          sdkmanager 'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            .work/target
+          key: android-${{ matrix.abi }}-ndk28-${{ hashFiles('scripts/*.py','native/*.patch','native/Cargo.toml','native/build.rs','native/mobile_power.rs') }}
+      - name: Run packet routing and power policy tests
+        run: |
+          for f in native/mobile_power.rs native/src/route_table.rs; do
+            rustc --edition 2024 --test "$f" -o "$RUNNER_TEMP/unit"
+            "$RUNNER_TEMP/unit"
+          done
+      - name: Build native libraries
+        run: ./gradlew --console=plain :app:buildCore
+      - name: Verify Android app and build ARM64 packages
+        if: matrix.abi == 'arm64-v8a'
+        run: |
+          ./gradlew --console=plain :app:testDebugUnitTest :app:lintRelease :app:assemblePreview :app:assembleRelease
+          mkdir -p dist
+          cp app/build/outputs/apk/preview/app-preview.apk dist/EasyTier-Android-arm64-v8a-preview.apk
+          cp app/build/outputs/apk/release/app-release-unsigned.apk dist/EasyTier-Android-arm64-v8a-unsigned.apk
+          cp app/build/generated/upstream.json dist/
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify dist/*-preview.apk
+          python3 scripts/verify.py dist/*apk
+          (cd dist && sha256sum *.apk upstream.json > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - name: Build and run instrumentation on Android
+        if: matrix.abi == 'x86_64'
+        shell: bash
+        run: |
+          ./gradlew --console=plain :app:assembleDebug :app:assembleDebugAndroidTest
+          python3 scripts/verify.py app/build/outputs/apk/debug/app-debug.apk
+          sdkmanager emulator 'system-images;android-35;google_apis;x86_64'
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          echo no | avdmanager create avd --force --name tests --package 'system-images;android-35;google_apis;x86_64'
+          "$ANDROID_HOME/emulator/emulator" -avd tests -no-window -no-boot-anim -no-snapshot -noaudio -gpu swiftshader -memory 3072 -accel on > "$RUNNER_TEMP/emu.log" 2>&1 &
+          emulator_pid=$!
+          trap 'adb emu kill || true' EXIT
+          adb start-server
+          for attempt in {1..120}; do
+            if ! kill -0 "$emulator_pid"; then tail -80 "$RUNNER_TEMP/emu.log"; exit 1; fi
+            if [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then break; fi
+            sleep 3
+          done
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+          adb shell input keyevent 82
+          ./gradlew --console=plain :app:connectedDebugAndroidTest
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: matrix.abi == 'arm64-v8a'
+        with:
+          name: EasyTier-Android-arm64-v8a
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: verification-${{ matrix.abi }}
+          path: |
+            app/build/reports/tests/
+            app/build/reports/androidTests/
+            app/build/reports/lint-results-release.*
+          if-no-files-found: ignore
+          retention-days: 7

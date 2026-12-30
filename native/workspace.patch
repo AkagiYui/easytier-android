@@ -1,0 +1,37 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -4,6 +4,7 @@
+     "easytier-core",
+     "easytier-proto",
+     "easytier",
++    "et-android",
+     "easytier-web",
+     "easytier-gui/src-tauri",
+     "easytier-contrib/easytier-mini",
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3487,6 +3487,24 @@
+ ]
+ 
+ [[package]]
++name = "et-android"
++version = "0.1.0"
++dependencies = [
++ "anyhow",
++ "async-trait",
++ "easytier",
++ "easytier-core",
++ "easytier-proto",
++ "jni 0.21.1",
++ "libc",
++ "serde_json",
++ "subtle",
++ "tokio",
++ "toml 1.1.6+spec-1.1.0",
++ "uuid",
++]
++
++[[package]]
+ name = "event-listener"
+ version = "5.4.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"

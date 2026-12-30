@@ -1,0 +1,4 @@
+<resources>
+    <color name="window">#101218</color>
+    <bool name="day">false</bool>
+</resources>

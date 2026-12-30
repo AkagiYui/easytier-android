@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">EasyTier</string>
+    <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/window</item>
+        <item name="android:windowLightStatusBar">@bool/day</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+    <color name="window">#F5F6FA</color>
+    <bool name="day">true</bool>
+    <color name="icon_plate">#414BDD</color>
+</resources>

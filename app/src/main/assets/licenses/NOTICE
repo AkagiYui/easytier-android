@@ -1,0 +1,15 @@
+EasyTier Android
+Copyright (c) EasyTier Android contributors
+GNU Lesser General Public License, version 3.
+Source code and build instructions: https://github.com/AkagiYui/easytier-android
+
+Includes modified EasyTier v2.7.2, copyright EasyTier contributors.
+Upstream: https://github.com/EasyTier/EasyTier
+Local modifications to the workspace, mobile power management, virtual address
+reporting and inbound policy are in native/. See LGPL-3.0 and GPL-3.0.
+
+External proxy transport: hev-socks5-tunnel, hev-socks5-core, hev-task-system,
+lwIP and YAML. See the corresponding notices in this directory.
+
+The application uses Kotlin, kotlinx.coroutines, AndroidX, ZXing and the Shizuku
+API. See Apache-2.0 and the licenses bundled by the respective libraries.

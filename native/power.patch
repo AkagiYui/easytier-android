@@ -1,0 +1,198 @@
+--- a/easytier-core/src/gateway/proxy/service.rs
++++ b/easytier-core/src/gateway/proxy/service.rs
+@@ -128,6 +128,14 @@
+     fn should_deny_proxy(&self, destination: SocketAddr, is_udp: bool) -> bool {
+         let destination_is_local = self.host.is_local_ip(&destination.ip())
+             || self.peer_manager.is_local_virtual_ip(&destination.ip());
++        // No-TUN rewrites virtual destinations to localhost. Keep both
++        // stream transports and UDP closed until this instance opts in.
++        if (destination_is_local || destination.ip().is_loopback())
++            && self.config.snapshot().services.proxy.no_tun
++            && !self.peer_manager.mobile_power().service_allowed(destination.port(), is_udp)
++        {
++            return true;
++        }
+         if !destination_is_local {
+             return false;
+         }
+--- a/easytier-core/src/lib.rs
++++ b/easytier-core/src/lib.rs
+@@ -11,6 +11,7 @@
+ pub mod listener;
+ #[cfg(feature = "management-rpc")]
+ pub mod management;
++pub mod mobile_power;
+ pub mod packet;
+ pub mod peers;
+ pub mod process_runtime;
+--- a/easytier-core/src/peers/context.rs
++++ b/easytier-core/src/peers/context.rs
+@@ -272,6 +272,7 @@
+ /// Peer context backed by one core-owned submitted snapshot and its instance
+ /// runtime resources.
+ pub(crate) struct CorePeerContext {
++    pub(crate) mobile: crate::mobile_power::MobilePower,
+     config: CoreRuntimeConfigStore,
+     foreign_parent: Option<CoreRuntimeConfigStore>,
+     avoid_relay_data_preference: AtomicBool,
+@@ -329,6 +330,7 @@
+                 .map_or_else(CredentialManager::new, CredentialManager::from_storage),
+         );
+         Self {
++            mobile: Default::default(),
+             instance_recv_limiter: Arc::new(ArcSwapOption::new(
+                 config.snapshot().peer.instance_recv_bucket(),
+             )),
+@@ -591,6 +593,7 @@
+ }
+ 
+ pub(crate) trait PeerContext: Send + Sync {
++    fn mobile_power(&self) -> Option<&crate::mobile_power::MobilePower> { None }
+     fn host_routing_policy(&self) -> HostRoutingPolicy {
+         HostRoutingPolicy::default()
+     }
+@@ -813,6 +816,7 @@
+ }
+ 
+ impl PeerContext for CorePeerContext {
++    fn mobile_power(&self) -> Option<&crate::mobile_power::MobilePower> { Some(&self.mobile) }
+     fn max_direct_conns_per_peer_in_foreign_network(&self) -> usize {
+         self.snapshot().max_direct_conns_per_peer_in_foreign_network
+     }
+--- a/easytier-core/src/peers/conn/peer_conn.rs
++++ b/easytier-core/src/peers/conn/peer_conn.rs
+@@ -556,6 +556,10 @@
+ 
+     pub(crate) fn is_attached(&self) -> bool {
+         self.origin == PeerConnectionOrigin::Attached
++    }
++
++    pub(super) fn mobile_prunable(&self) -> bool {
++        self.is_hole_punched() || self.origin == PeerConnectionOrigin::Direct
+     }
+ 
+     pub fn is_hole_punched(&self) -> bool {
+@@ -1710,6 +1714,9 @@
+                     {
+                         continue;
+                     }
++                    if data_packet_payload_len(&zc_packet).is_some() && let Some(power) = context.mobile_power() {
++                        power.traffic();
++                    }
+                     let Some(peer_mgr_hdr) = zc_packet.mut_peer_manager_header() else {
+                         tracing::error!(
+                             "unexpected packet: {:?}, cannot decode peer manager hdr",
+@@ -1805,6 +1812,9 @@
+         if self.session_retired() {
+             self.close_event_notifier.notify_close();
+             return Err(Error::SecretKeyError("retired peer session".into()));
++        }
++        if data_packet_payload_len(&msg).is_some() && let Some(power) = self.context.mobile_power() {
++            power.traffic();
+         }
+         // A slow ordinary queue must not stall a shared packet dispatcher.
+         // Drop the current item (including its whole RPC batch) on overflow.
+--- a/easytier-core/src/peers/conn/peer_conn_ping.rs
++++ b/easytier-core/src/peers/conn/peer_conn_ping.rs
+@@ -301,6 +301,7 @@
+         let controller_loss_counter = loss_counter.clone();
+         let max_interval = self.max_interval;
+         let fast_ping = self.fast_ping.clone();
++        let policy = self.context.clone();
+         controller_tasks.spawn(async move {
+             let mut controller =
+                 PingIntervalController::new(throughput, controller_loss_counter, max_interval);
+@@ -311,6 +312,10 @@
+                 } else {
+                     max_interval
+                 };
++                // Leave the normal loss/one-way traffic and fast-ping checks in control.
++                if policy.mobile_power().is_some_and(|p| p.saving()) {
++                    controller.backoff_idx = controller.max_backoff_idx;
++                }
+                 if !controller.should_send_ping() {
+                     continue;
+                 }
+--- a/easytier-core/src/peers/conn/peer.rs
++++ b/easytier-core/src/peers/conn/peer.rs
+@@ -338,6 +338,21 @@
+         conn.send_msg(msg).await?;
+ 
+         Ok(None)
++    }
++
++    pub(crate) fn prune_mobile_idle(&self, power: &crate::mobile_power::MobilePower) {
++        let mut live: Vec<_> = self.conns.iter()
++            .filter(|c| !c.is_closed()).map(|c| c.value().clone()).collect();
++        if live.len() < 2 { return; }
++        live.sort_by_key(|c| (c.mobile_prunable(), conn_selection_key(c)));
++        let keep = &live[0];
++        if keep.get_stats().latency_us == 0 { return; }
++        for conn in &live[1..] {
++            if keep.is_closed() || !power.deep() { break; }
++            if conn.mobile_prunable() {
++                let _ = self.close_event_sender.try_send(conn.get_conn_id());
++            }
++        }
+     }
+ 
+     pub async fn close_peer_conn(&self, conn_id: &PeerConnId) -> Result<(), Error> {
+--- a/easytier-core/src/peers/peer_manager.rs
++++ b/easytier-core/src/peers/peer_manager.rs
+@@ -1501,13 +1501,22 @@
+         (self.context.hostname(), self.context.ipv4().map(Into::into))
+     }
+ 
++    pub fn mobile_addresses(&self) -> (Option<cidr::Ipv4Inet>, Option<cidr::Ipv6Inet>) {
++        (self.context.ipv4(), self.context.ipv6())
++    }
++
++    pub fn mobile_power(&self) -> &crate::mobile_power::MobilePower {
++        &self.context.mobile
++    }
++
+     pub fn p2p_policy_flags(&self) -> P2pPolicyFlags {
+         let flags = self.context.flags();
+         P2pPolicyFlags {
+             disable_udp_hole_punching: flags.disable_udp_hole_punching,
+             disable_sym_hole_punching: flags.disable_sym_hole_punching,
+             disable_upnp: flags.disable_upnp,
+-            lazy_p2p: flags.lazy_p2p,
++            lazy_p2p: flags.lazy_p2p
++                || (self.context.mobile.saving() && !flags.p2p_only && !flags.need_p2p),
+             disable_p2p: flags.disable_p2p,
+             need_p2p: flags.need_p2p,
+         }
+@@ -2379,8 +2384,16 @@
+         let recent_traffic = self.recent_traffic.clone();
+         let peers = self.peer_map.clone();
+         let foreign_network_client = self.foreign_network_client.clone();
++        let context = self.context.clone();
+         tasks.lock().await.spawn(async move {
+             loop {
++                if let Some(power) = context.mobile_power().filter(|p| p.deep()) {
++                    for id in peers.list_peers() {
++                        if let Some(peer) = peers.get_peer_by_id(id) {
++                            peer.prune_mobile_idle(power);
++                        }
++                    }
++                }
+                 recent_traffic.gc(Instant::now(), |peer_id| {
+                     if let Some(peer) = peers.get_peer_by_id(peer_id) {
+                         peer.has_directly_connected_conn()
+@@ -2671,6 +2684,7 @@
+     ) -> Result<(), Error> {
+         let packet_policy = self.context.packet_policy();
+         self.mark_recent_traffic_with_policy(dst_peer_id, packet_policy);
++        if let Some(power) = self.context.mobile_power() { power.traffic(); }
+         self.check_p2p_only_before_send(dst_peer_id, packet_policy)?;
+ 
+         if msg.peer_manager_header().unwrap().packet_type == PacketType::Data as u8 {
+@@ -2834,6 +2848,7 @@
+             ip_addr
+         );
+ 
++        if let Some(power) = self.context.mobile_power() { power.traffic(); }
+         msg.fill_peer_manager_hdr(self.my_peer_id, 0, PacketType::Data as u8);
+         let filters_registered = !self.nic_packet_process_pipeline.load().is_empty();
+         let Some(mut msg) = self.run_nic_packet_process_pipeline(msg).await else {
